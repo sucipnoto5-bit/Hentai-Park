@@ -605,7 +605,7 @@ export function SettingsPage({ navigate }: { navigate: (url: string) => void }) 
             {field('onlineSearchSuggestions', '在线搜索联想', settings.onlineSearchSuggestions === true)}
             <p>{t('开启后，输入中的关键词、链接或编号会发送给本实例，并可能发送给站点。无痕模式下暂停。')}</p>
             <PreferenceFields
-              keys={['autoTranslateContent', 'tagDownloadReminders']}
+              keys={['autoTranslateContent', 'autoTranslateSearch', 'tagDownloadReminders']}
               settings={settings}
               onChange={(patch) =>
                 setSettings({ ...settings, ...patch,

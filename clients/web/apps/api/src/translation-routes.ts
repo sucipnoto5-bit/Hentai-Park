@@ -82,6 +82,82 @@ export function registerTranslationRoutes(router:FastifyInstance,db:DatabaseSync
   const translator=new ContentTranslator();const enabled=()=>{const row=db.prepare("SELECT value_json FROM app_settings WHERE key='contentTranslationEnabled'").get();return row&&JSON.parse(String(row.value_json))===true;};
   router.post('/translate',async request=>{const body=request.body as Row;if(!enabled()||body?.confirmed!==true)throw fail('CONFIRM_REQUIRED',409);if(typeof body.text!=='string'||typeof body.locale!=='string')throw fail('BAD_REQUEST');return {text:await translator.translate(body.text,body.locale,signal(request)),locale:body.locale,requestId:request.id};});
   router.post('/search/translate',async request=>{const body=request.body as Row;if(!enabled()||body?.confirmed!==true)throw fail('CONFIRM_REQUIRED',409);if(typeof body.text!=='string'||!Array.isArray(body.locales)||!body.locales.length||body.locales.length>8||body.locales.some(value=>typeof value!=='string'||!locales.includes(value)))throw fail('BAD_REQUEST');const text=body.text;const results=await Promise.allSettled((body.locales as string[]).map(locale=>translator.translate(text,locale,signal(request))));return {translations:Object.fromEntries(results.flatMap((result,index)=>result.status==='fulfilled'?[[String((body.locales as string[])[index]),result.value]]:[])),failed:results.filter(result=>result.status==='rejected').length,requestId:request.id};});
+  // 聚合搜索按站点语言定向翻译：请求方给出站点语言清单，常见词优先走内置词典，其余调用翻译并按站点分桶返回。
+  router.post('/search/translate-for-sites',async request=>{
+    const body=request.body as Row;if(body?.confirmed!==true)throw fail('CONFIRM_REQUIRED',409);
+    if(typeof body.text!=='string'||!body.text.trim()||body.text.length>512)throw fail('BAD_REQUEST');
+    if(!Array.isArray(body.sites)||!body.sites.length||body.sites.length>101)throw fail('BAD_REQUEST');
+    const text=body.text.trim();
+    const hasCjk=/[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/.test(text);
+    const hasKana=/[\u3040-\u30ff]/.test(text);
+    const hasHangul=/[\uac00-\ud7af\u1100-\u11ff]/.test(text);
+    const looksLikeCode=!text.includes(' ')&&/\d/.test(text)&&(text.match(/[A-Za-z]/g)?.length??0)<=5;
+    const script=hasCjk?'zh':hasKana?'ja':hasHangul?'ko':(/^[A-Za-z0-9\s'&.\-+]+$/.test(text)&&/[A-Za-z]/.test(text)&&!looksLikeCode)?'en':null;
+    if(script===null)return {siteKeywords:{},failed:0,requestId:request.id};
+    const curatedMap:Record<string,Record<string,string>>={
+      '抖音':{en:'tiktok',ja:'ティックトック',ko:'틱톡'},
+      '原神':{en:'genshin impact',ja:'原神',ko:'원신'},
+      '牛头人':{en:'ntr',ja:'寝取り'},
+      '黑丝':{en:'black stockings',ja:'黒スト'},
+      '白丝':{en:'white stockings',ja:'白スト'},
+      '丝袜':{en:'stockings',ja:'ストッキング'},
+      '女仆':{en:'maid',ja:'メイド'},
+      '人妻':{en:'milf',ja:'人妻'},
+      '无码':{en:'uncensored',ja:'無修正'},
+      '步兵':{en:'uncensored',ja:'無修正'},
+      '有码':{en:'censored'},
+      '骑兵':{en:'censored'},
+      '里番':{en:'hentai'},
+      '本子':{en:'doujinshi'},
+      '巨乳':{en:'big breasts'},
+      '百合':{en:'yuri'},
+      '耽美':{en:'yaoi'},
+      '中文字幕':{en:'chinese subtitle'},
+    };
+    const simplified=traditionalToSimplified(text);
+    const targetsOf=(language:unknown):string[]=>{const raw=String(language??'').trim().toLowerCase();if(!raw)return [];const base=raw.split(/[-_]/)[0]!;
+      let list:string[];
+      if(base==='zh'||base==='chinese')list=['hant','tw','hk','mo'].some(part=>raw.includes(part))?['zh-Hant']:['zh-Hans'];
+      else if(base==='multi')list=['en','ja'];
+      else if(base==='ja'||base==='japanese')list=['ja'];
+      else if(base==='ko'||base==='korean')list=['ko'];
+      else if(base==='en'||base==='english')list=['en'];
+      else if(base==='es'||base==='spanish')list=['es'];
+      else if(base==='ru'||base==='russian')list=['ru'];
+      else if(base==='ar'||base==='arabic')list=['ar'];
+      else list=['en'];
+      return list.filter(target=>!(script==='zh'&&target==='zh-Hans')&&target!==script);};
+    const sites=(body.sites as Array<{source?:unknown;language?:unknown}>).map(site=>({source:String(site.source??''),targets:targetsOf(site.language)}));
+    const needed=[...new Set(sites.flatMap(site=>site.targets))];
+    const translated=new Map<string,string>();
+    const pending:string[]=[];
+    const curated=curatedMap[simplified];
+    for(const locale of needed){
+      const code=targetCode(locale);
+      const hit=curated?.[code]??curated?.[locale];
+      if(hit)translated.set(locale,hit);
+      else pending.push(locale);
+    }
+    let failed=0;
+    if(pending.length&&enabled()){
+      const results=await Promise.allSettled(pending.map(locale=>translator.translate(text,locale,signal(request))));
+      results.forEach((result,index)=>{
+        if(result.status==='fulfilled'){
+          const locale=pending[index]!;
+          const raw=result.value.trim();
+          translated.set(locale,(locale==='en'&&/^tik\s+tok$/i.test(raw))?'tiktok':raw);
+        }else{
+          failed++;
+        }
+      });
+    }
+    const siteKeywords:Record<string,string[]>=Object.create(null);
+    for(const site of sites){
+      const extras=site.targets.map(target=>translated.get(target)).filter((word):word is string=>Boolean(word));
+      if(extras.length)siteKeywords[site.source]=[...new Set([text,...extras])];
+    }
+    return {siteKeywords,failed,requestId:request.id};
+  });
   router.get('/tag-packs',async request=>({items:db.prepare('SELECT source,locale,version,updated_at FROM tag_translation_packs ORDER BY source,locale').all(),requestId:request.id}));
   router.get('/tag-packs/:source/:locale',async request=>{const p=request.params as Row;const row=db.prepare('SELECT payload_json FROM tag_translation_packs WHERE source=? AND locale=?').get(String(p.source),String(p.locale));if(!row)throw fail('NOT_FOUND',404);return {...JSON.parse(String(row.payload_json)),requestId:request.id};});
   router.post('/tag-packs',async request=>({...storeTagPack(db,request.body),requestId:request.id}));
