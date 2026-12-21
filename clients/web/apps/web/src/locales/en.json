@@ -2140,5 +2140,7 @@
   "静音": "Mute",
   "取消静音": "Unmute",
   "本地离线": "Offline",
-  "本地离线文件不可用，已自动切换在线源": "Local offline files are unavailable; switched to online source automatically"
+  "本地离线文件不可用，已自动切换在线源": "Local offline files are unavailable; switched to online source automatically",
+  "自动翻译搜索关键词": "Auto-translate search keywords",
+  "全局搜索按站点语言自动匹配并补充对应译词，无痕模式下暂停": "Automatically match and add translated keywords by site language in global search; paused in incognito mode"
 }
