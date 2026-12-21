@@ -91,6 +91,8 @@ public struct InstalledSite: Identifiable, Sendable {
   public let browseLayout: String?
   public let brandColor: String?
   public let reverseCategory: String?
+  /// Content language declared by the plugin manifest, e.g. 'zh' | 'en' | 'multi'.
+  public let language: String?
   public let entryFeed: Feed?
   public let search: Bool?
   public let searchSuggestions: Bool
@@ -139,6 +141,7 @@ public struct InstalledSite: Identifiable, Sendable {
     browseLayout = site["browseLayout"] as? String
     brandColor = site["color"] as? String
     reverseCategory = site["reverseCategory"] as? String
+    language = site["language"] as? String
     search = site["search"] as? Bool
     searchEnabled = site["enabled"] as? Bool != false
     workIDPattern = site["idPattern"] as? String

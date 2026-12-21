@@ -21,9 +21,115 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import org.json.JSONObject
 
 internal const val translationNotice = "翻译时，所选标题、简介、标签、评论、正文、字幕、弹幕及搜索词会发送给 Google 翻译。已命中当前语言词包的内容不发送；账号凭据、Cookie 和阅读记录不作为翻译数据发送。"
 private val translationSlots = Semaphore(2)
+
+// 聚合搜索按站点语言定向翻译：先判定关键词书写系统，再按站点声明的语言挑选翻译目标。
+// 站点语言不在八种翻译目标里时退回英文（这类站点标题通常是罗马字或英文）。
+private val curatedSearchTerms: Map<Pair<String, String>, String> = mapOf(
+    ("抖音" to "en") to "tiktok",
+    ("抖音" to "ja") to "ティックトック",
+    ("抖音" to "ko") to "틱톡",
+    ("原神" to "en") to "genshin impact",
+    ("原神" to "ja") to "原神",
+    ("原神" to "ko") to "원신",
+    ("牛头人" to "en") to "ntr",
+    ("牛头人" to "ja") to "寝取り",
+    ("黑丝" to "en") to "black stockings",
+    ("黑丝" to "ja") to "黒スト",
+    ("白丝" to "en") to "white stockings",
+    ("白丝" to "ja") to "白スト",
+    ("丝袜" to "en") to "stockings",
+    ("丝袜" to "ja") to "ストッキング",
+    ("女仆" to "en") to "maid",
+    ("女仆" to "ja") to "メイド",
+    ("人妻" to "en") to "milf",
+    ("人妻" to "ja") to "人妻",
+    ("无码" to "en") to "uncensored",
+    ("步兵" to "en") to "uncensored",
+    ("无码" to "ja") to "無修正",
+    ("步兵" to "ja") to "無修正",
+    ("有码" to "en") to "censored",
+    ("骑兵" to "en") to "censored",
+    ("里番" to "en") to "hentai",
+    ("本子" to "en") to "doujinshi",
+    ("巨乳" to "en") to "big breasts",
+    ("百合" to "en") to "yuri",
+    ("耽美" to "en") to "yaoi",
+    ("中文字幕" to "en") to "chinese subtitle",
+)
+
+internal fun aggregateKeywordScript(keyword: String): String? {
+    val trimmed = keyword.trim()
+    if (trimmed.isEmpty() || "://" in trimmed) return null
+    if (trimmed.any { it in '\u3400'..'\u4dbf' || it in '\u4e00'..'\u9fff' || it in '\uf900'..'\ufaff' }) return "zh"
+    if (trimmed.any { it in '\u3040'..'\u30ff' }) return "ja"
+    if (trimmed.any { it in '\uac00'..'\ud7af' || it in '\u1100'..'\u11ff' }) return "ko"
+    val ascii = trimmed.all { it.isLetterOrDigit() && it.code < 128 || it in " '&.-+" } && trimmed.any { it in 'A'..'Z' || it in 'a'..'z' }
+    val codeLike = ' ' !in trimmed && trimmed.any { it.isDigit() } && trimmed.count { it in 'A'..'Z' || it in 'a'..'z' } <= 5
+    return if (ascii && !codeLike) "en" else null
+}
+
+internal fun aggregateTargetLanguages(language: String, queryScript: String): List<String> {
+    val raw = language.trim().lowercase()
+    if (raw.isEmpty()) return emptyList()
+    val base = raw.substringBefore('-').substringBefore('_')
+    val targets = when (base) {
+        "zh", "chinese" -> if (listOf("hant", "tw", "hk", "mo").any { it in raw }) listOf("zh-TW") else listOf("zh-CN")
+        "multi" -> listOf("en", "ja")
+        "ja", "japanese" -> listOf("ja")
+        "ko", "korean" -> listOf("ko")
+        "en", "english" -> listOf("en")
+        "es", "spanish" -> listOf("es")
+        "ru", "russian" -> listOf("ru")
+        "ar", "arabic" -> listOf("ar")
+        else -> listOf("en")
+    }
+    return targets.filter { !(queryScript == "zh" && it == "zh-CN") && it != queryScript }
+}
+
+// 每个站点拿到原词和与自己语言匹配的译词，而不是把所有译词广播给所有站点。
+internal suspend fun aggregateSiteTerms(
+    context: Context, prefs: ReaderPreferences, keyword: String, sites: List<JSONObject>,
+): Map<String, List<String>> = coroutineScope {
+    val script = aggregateKeywordScript(keyword) ?: return@coroutineScope emptyMap()
+    val trimmed = keyword.trim()
+    val targets = LinkedHashSet<String>()
+    val siteTargets = HashMap<String, List<String>>()
+    for (site in sites) {
+        val list = aggregateTargetLanguages(site.optString("language"), script)
+        siteTargets[site.optString("key")] = list
+        targets.addAll(list)
+    }
+    if (targets.isEmpty()) return@coroutineScope emptyMap()
+    val translated = HashMap<String, String>()
+    val needNetwork = ArrayList<String>()
+    for (target in targets) {
+        val curated = curatedSearchTerms[trimmed to target]
+        if (curated != null) translated[target] = curated else needNetwork.add(target)
+    }
+    if (needNetwork.isNotEmpty()) {
+        val loaded = needNetwork.map { target ->
+            async {
+                target to try {
+                    val res = translate(context, prefs.proxy, trimmed, target).trim()
+                    if (target == "en" && res.equals("tik tok", ignoreCase = true)) "tiktok" else res
+                } catch (cancel: CancellationException) { throw cancel }
+                catch (_: Exception) { null }
+            }
+        }.awaitAll()
+        for ((target, word) in loaded) {
+            if (!word.isNullOrBlank()) translated[target] = word
+        }
+    }
+    if (translated.isEmpty()) return@coroutineScope emptyMap()
+    siteTargets.mapValues { (_, list) ->
+        val extras = list.mapNotNull { translated[it] }
+        (listOf(trimmed) + extras).distinctBy { it.lowercase() }
+    }
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
