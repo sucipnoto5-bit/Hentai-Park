@@ -90,19 +90,19 @@ internal fun aggregateTargetLanguages(language: String, queryScript: String): Li
     return targets.filter { !(queryScript == "zh" && it == "zh-CN") && it != queryScript }
 }
 
-// 每个站点拿到原词和与自己语言匹配的译词，而不是把所有译词广播给所有站点。
+// 站点登记的语言不可全信：中文站可能挂英文内容、英文站可能收日文内容，
+// 每个站点都广播全部译词，只排除与查询词相同文字的目标。
+internal fun aggregateAllTargets(queryScript: String): List<String> =
+    listOf("en", "ja", "ko", "es", "ru", "ar", "zh-TW")
+        .filter { it != queryScript && !(queryScript == "zh" && it == "zh-TW") }
+
+// 每个站点拿到原词和全部语言的译词，翻译次数与站点数量无关。
 internal suspend fun aggregateSiteTerms(
     context: Context, prefs: ReaderPreferences, keyword: String, sites: List<JSONObject>,
 ): Map<String, List<String>> = coroutineScope {
     val script = aggregateKeywordScript(keyword) ?: return@coroutineScope emptyMap()
     val trimmed = keyword.trim()
-    val targets = LinkedHashSet<String>()
-    val siteTargets = HashMap<String, List<String>>()
-    for (site in sites) {
-        val list = aggregateTargetLanguages(site.optString("language"), script)
-        siteTargets[site.optString("key")] = list
-        targets.addAll(list)
-    }
+    val targets = aggregateAllTargets(script)
     if (targets.isEmpty()) return@coroutineScope emptyMap()
     val translated = HashMap<String, String>()
     val needNetwork = ArrayList<String>()
@@ -125,10 +125,10 @@ internal suspend fun aggregateSiteTerms(
         }
     }
     if (translated.isEmpty()) return@coroutineScope emptyMap()
-    siteTargets.mapValues { (_, list) ->
-        val extras = list.mapNotNull { translated[it] }
-        (listOf(trimmed) + extras).distinctBy { it.lowercase() }
-    }
+    val extras = targets.mapNotNull { translated[it] }
+    if (extras.isEmpty()) return@coroutineScope emptyMap()
+    val terms = (listOf(trimmed) + extras).distinctBy { it.lowercase() }
+    sites.associate { it.optString("key") to terms }
 }
 
 @OptIn(ExperimentalLayoutApi::class)

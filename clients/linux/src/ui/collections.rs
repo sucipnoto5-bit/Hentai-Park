@@ -152,7 +152,6 @@ pub(super) fn search_next(
     };
     let key = string(&site, "key");
     let name = string(&site, "name");
-    let site_lang = string(&site, "language");
     let service = shell.app.service.clone();
     let query = word.clone();
     page.scope.clone().run(
@@ -167,8 +166,9 @@ pub(super) fn search_next(
             }
             let mut terms = vec![query.clone()];
             if auto_translate {
+                // 站点登记的语言不可全信，每个站点都广播全部译词，只排除与查询词相同文字的目标。
                 if let Some(script) = park_ffi::search_keyword_script(query.clone()) {
-                    for target in park_ffi::site_search_targets(site_lang.clone(), script) {
+                    for target in park_ffi::all_search_targets(script) {
                         if let Ok(translated) =
                             service.translate_text(query.clone(), target, request.clone())
                         {

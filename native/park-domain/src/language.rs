@@ -205,6 +205,15 @@ pub fn site_search_targets(language: &str, query_script: &str) -> Vec<&'static s
         .collect()
 }
 
+/// 站点语言不可全信（中文站可能挂英文内容、英文站可能收日文内容），每个站点都广播全部译词，
+/// 只排除与查询词本身相同文字的目标，翻译范围交给词表与开关控制。
+pub fn all_search_targets(query_script: &str) -> Vec<&'static str> {
+    const ALL: [&str; 7] = ["en", "ja", "ko", "es", "ru", "ar", "zh-TW"];
+    ALL.into_iter()
+        .filter(|target| !matches!((query_script, *target), ("zh", "zh-TW") | ("en", "en") | ("ja", "ja") | ("ko", "ko")))
+        .collect()
+}
+
 /// 常见高频搜片/搜漫热词的精确词典映射，弥补机器翻译在站点标签上的偏差（如「抖音」->「tiktok」）。
 pub fn curated_search_translation(keyword: &str, target: &str) -> Option<&'static str> {
     let normalized = normalized_search_text(keyword.trim());
@@ -275,6 +284,26 @@ mod tests {
         assert_eq!(site_search_targets("pt", "zh"), vec!["en"]);
         assert_eq!(site_search_targets("multi", "zh"), vec!["en", "ja"]);
         assert_eq!(site_search_targets("zh", "en"), vec!["zh-CN"]);
+    }
+
+    #[test]
+    fn all_targets_broadcast_every_language_except_query_script() {
+        assert_eq!(
+            all_search_targets("zh"),
+            vec!["en", "ja", "ko", "es", "ru", "ar"]
+        );
+        assert_eq!(
+            all_search_targets("en"),
+            vec!["ja", "ko", "es", "ru", "ar", "zh-TW"]
+        );
+        assert_eq!(
+            all_search_targets("ja"),
+            vec!["en", "ko", "es", "ru", "ar", "zh-TW"]
+        );
+        assert_eq!(
+            all_search_targets("ko"),
+            vec!["en", "ja", "es", "ru", "ar", "zh-TW"]
+        );
     }
 
     #[test]

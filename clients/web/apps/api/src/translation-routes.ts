@@ -115,24 +115,16 @@ export function registerTranslationRoutes(router:FastifyInstance,db:DatabaseSync
       '中文字幕':{en:'chinese subtitle'},
     };
     const simplified=traditionalToSimplified(text);
-    const targetsOf=(language:unknown):string[]=>{const raw=String(language??'').trim().toLowerCase();if(!raw)return [];const base=raw.split(/[-_]/)[0]!;
-      let list:string[];
-      if(base==='zh'||base==='chinese')list=['hant','tw','hk','mo'].some(part=>raw.includes(part))?['zh-Hant']:['zh-Hans'];
-      else if(base==='multi')list=['en','ja'];
-      else if(base==='ja'||base==='japanese')list=['ja'];
-      else if(base==='ko'||base==='korean')list=['ko'];
-      else if(base==='en'||base==='english')list=['en'];
-      else if(base==='es'||base==='spanish')list=['es'];
-      else if(base==='ru'||base==='russian')list=['ru'];
-      else if(base==='ar'||base==='arabic')list=['ar'];
-      else list=['en'];
-      return list.filter(target=>!(script==='zh'&&target==='zh-Hans')&&target!==script);};
-    const sites=(body.sites as Array<{source?:unknown;language?:unknown}>).map(site=>({source:String(site.source??''),targets:targetsOf(site.language)}));
-    const needed=[...new Set(sites.flatMap(site=>site.targets))];
+    // 站点登记的语言不可全信：中文站可能挂英文内容、英文站可能收日文内容，
+    // 每个站点都广播全部译词，只排除与查询词相同文字的目标。
+    const allTargets=(queryScript:string):string[]=>['en','ja','ko','es','ru','ar','zh-Hant']
+      .filter(target=>target!==queryScript&&!(queryScript==='zh'&&target==='zh-Hant'));
+    const targets=allTargets(script);
+    const sites=[...new Set((body.sites as Array<{source?:unknown}>).map(site=>String(site.source??'').trim()).filter(Boolean))];
     const translated=new Map<string,string>();
     const pending:string[]=[];
     const curated=curatedMap[simplified];
-    for(const locale of needed){
+    for(const locale of targets){
       const code=targetCode(locale);
       const hit=curated?.[code]??curated?.[locale];
       if(hit)translated.set(locale,hit);
@@ -152,9 +144,12 @@ export function registerTranslationRoutes(router:FastifyInstance,db:DatabaseSync
       });
     }
     const siteKeywords:Record<string,string[]>=Object.create(null);
-    for(const site of sites){
-      const extras=site.targets.map(target=>translated.get(target)).filter((word):word is string=>Boolean(word));
-      if(extras.length)siteKeywords[site.source]=[...new Set([text,...extras])];
+    if(sites.length){
+      const extras=targets.map(target=>translated.get(target)).filter((word):word is string=>Boolean(word));
+      if(extras.length){
+        const terms=[...new Set([text,...extras])];
+        for(const source of sites)siteKeywords[source]=terms;
+      }
     }
     return {siteKeywords,failed,requestId:request.id};
   });

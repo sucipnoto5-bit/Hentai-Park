@@ -141,6 +141,14 @@ internal static class ContentTranslation
         return targets.Where(t => !(queryScript == "zh" && t == "zh-CN") && t != queryScript).ToList();
     }
 
+    // 站点登记的语言不可全信：中文站可能挂英文内容、英文站可能收日文内容，
+    // 每个站点都广播全部译词，只排除与查询词相同文字的目标。
+    internal static IReadOnlyList<string> AllSearchTargets(string queryScript)
+    {
+        string[] all = ["en", "ja", "ko", "es", "ru", "ar", "zh-TW"];
+        return all.Where(t => t != queryScript && !(queryScript == "zh" && t == "zh-TW")).ToList();
+    }
+
     internal static async Task<IReadOnlyDictionary<string, IReadOnlyList<string>>> TranslateSearchForSitesAsync(
         string keyword, IReadOnlyList<InstalledSourceRecord> sites, CancellationToken ct)
     {
@@ -148,22 +156,13 @@ internal static class ContentTranslation
         var script = SearchKeywordScript(trimmed);
         if (script is null) return new Dictionary<string, IReadOnlyList<string>>();
 
-        var siteTargets = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
-        var needed = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var src in sites)
-        {
-            var targets = SiteSearchTargets(src.Manifest.Language, script);
-            if (targets.Count > 0)
-            {
-                siteTargets[src.Key] = targets;
-                foreach (var target in targets) needed.Add(target);
-            }
-        }
-        if (needed.Count == 0) return new Dictionary<string, IReadOnlyList<string>>();
+        // 站点语言不可全信，每个站点都广播全部译词；翻译次数只取决于目标语言数。
+        var targets = AllSearchTargets(script);
+        if (targets.Count == 0) return new Dictionary<string, IReadOnlyList<string>>();
 
         var translated = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
         var simplified = TraditionalToSimplified(trimmed);
-        await Task.WhenAll(needed.Select(async target =>
+        await Task.WhenAll(targets.Select(async target =>
         {
             if (CuratedSearchTerms.TryGetValue((simplified, target), out var curated))
             {
@@ -179,18 +178,17 @@ internal static class ContentTranslation
             catch { /* 单个语言失败不阻断原词搜索 */ }
         }));
 
-        var result = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
-        foreach (var (key, targets) in siteTargets)
+        var terms = new List<string> { trimmed };
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { trimmed };
+        foreach (var target in targets)
         {
-            var terms = new List<string> { trimmed };
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { trimmed };
-            foreach (var target in targets)
-            {
-                if (translated.TryGetValue(target, out var word) && seen.Add(word))
-                    terms.Add(word);
-            }
-            if (terms.Count > 1) result[key] = terms;
+            if (translated.TryGetValue(target, out var word) && seen.Add(word))
+                terms.Add(word);
         }
-        return result;
+        if (terms.Count <= 1) return new Dictionary<string, IReadOnlyList<string>>();
+        return sites.ToDictionary(
+            src => src.Key,
+            _ => (IReadOnlyList<string>)terms,
+            StringComparer.Ordinal);
     }
 }

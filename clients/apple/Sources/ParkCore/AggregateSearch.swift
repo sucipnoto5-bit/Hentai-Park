@@ -179,23 +179,22 @@ extension ProgressSession {
     return targets.filter { !(queryScript == "zh" && $0 == "zh-CN") && $0 != queryScript }
   }
 
+  // 站点登记的语言不可全信：中文站可能挂英文内容、英文站可能收日文内容，
+  // 每个站点都广播全部译词，只排除与查询词相同文字的目标。
+  public static func allSearchTargets(queryScript: String) -> [String] {
+    ["en", "ja", "ko", "es", "ru", "ar", "zh-TW"]
+      .filter { $0 != queryScript && !(queryScript == "zh" && $0 == "zh-TW") }
+  }
+
   public func autoTranslateSiteTerms(_ library: SourceLibrary, keyword: String, sites: [InstalledSite]) async -> [String: [String]] {
     let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, let script = Self.searchKeywordScript(trimmed) else { return [:] }
     guard (try? await privacySettings().autoTranslateSearch) ?? true else { return [:] }
-    var siteTargets = [String: [String]]()
-    var needed = [String]()
-    var seenTargets = Set<String>()
-    for site in sites {
-      let targets = Self.siteSearchTargets(language: site.language ?? "", queryScript: script)
-      if !targets.isEmpty {
-        siteTargets[site.key] = targets
-        for t in targets where seenTargets.insert(t).inserted { needed.append(t) }
-      }
-    }
-    guard !needed.isEmpty else { return [:] }
+    // 站点语言不可全信，每个站点都广播全部译词；翻译次数只取决于目标语言数。
+    let targets = Self.allSearchTargets(queryScript: script)
+    guard !targets.isEmpty else { return [:] }
     var translated = [String: String]()
-    for target in needed {
+    for target in targets {
       if Task.isCancelled { return [:] }
       if let hit = Self.curatedSearchTerms[trimmed]?[target] {
         translated[target] = hit
@@ -207,16 +206,17 @@ extension ProgressSession {
       }
     }
     guard !translated.isEmpty else { return [:] }
-    var out = [String: [String]]()
-    for (key, targets) in siteTargets {
-      var seen = Set([trimmed.lowercased()])
-      var list = [trimmed]
-      for target in targets {
-        if let word = translated[target], seen.insert(word.lowercased()).inserted {
-          list.append(word)
-        }
+    var seen = Set([trimmed.lowercased()])
+    var list = [trimmed]
+    for target in targets {
+      if let word = translated[target], seen.insert(word.lowercased()).inserted {
+        list.append(word)
       }
-      if list.count > 1 { out[key] = list }
+    }
+    guard list.count > 1 else { return [:] }
+    var out = [String: [String]]()
+    for site in sites {
+      out[site.key] = list
     }
     return out
   }

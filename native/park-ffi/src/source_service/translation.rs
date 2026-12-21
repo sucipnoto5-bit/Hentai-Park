@@ -344,6 +344,14 @@ pub fn site_search_targets(language: String, query_script: String) -> Vec<String
         .collect()
 }
 
+#[uniffi::export]
+pub fn all_search_targets(query_script: String) -> Vec<String> {
+    park_domain::all_search_targets(&query_script)
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
