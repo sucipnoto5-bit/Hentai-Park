@@ -60,7 +60,7 @@ public sealed class AppSettings
             [SettingsDomain.Video] = ["danmakuArea", "voiceBackgroundPlayback"],
             [SettingsDomain.Network] =
             [
-                "dataSavingMode", "proxy", "siteDnsFallback", "imageConcurrency", "cacheLimitMb",
+                "dataSavingMode", "siteDnsFallback", "imageConcurrency", "cacheLimitMb",
                 "downloadConcurrency", "downloadSiteConcurrency", "downloadTaskConcurrency",
                 "downloadWifiOnly", "downloadDirectory", "pdfPagesPerFile",
             ],
@@ -179,11 +179,15 @@ public sealed class AppSettings
             throw;
         }
 
+        var values = parsed as JsonObject ?? [];
+        // Windows follows the system proxy. Retire any legacy address and credentials.
+        var removedProxy = values.Remove("proxy");
         lock (_lock)
         {
-            ReplaceValuesLocked(parsed as JsonObject ?? []);
+            ReplaceValuesLocked(values);
             FreshInstall = _values.Count == 0;
         }
+        if (removedProxy) await FlushAsync(ct).ConfigureAwait(false);
     }
 
     public JsonObject? RememberedFilters(string scope)
@@ -243,6 +247,12 @@ public sealed class AppSettings
             else all[scope] = preset.DeepClone();
             SetNode("rememberedFilters", all);
         }
+    }
+
+    public int DesktopScale
+    {
+        get => Math.Clamp(GetInt32("desktopScale", 100), 75, 200);
+        set => Set("desktopScale", Math.Clamp(value, 75, 200));
     }
 
     public string ThemeMode
@@ -306,6 +316,10 @@ public sealed class AppSettings
         get => GetString("homeDimension", "all");
         set => Set("homeDimension", value);
     }
+
+    public bool AutoDownloadNew { get => GetBool("autoDownloadNew", false); set => Set("autoDownloadNew", value); }
+    public double NovelSpeechRate { get => Math.Clamp(GetDouble("novelSpeechRate", .5), .2, .8); set => Set("novelSpeechRate", value); }
+    public int NovelAutoScroll { get => Math.Clamp(GetInt32("novelAutoScroll", 30), 10, 100); set => Set("novelAutoScroll", value); }
 
     public string HomeMedia
     {
@@ -421,12 +435,6 @@ public sealed class AppSettings
     {
         get => GetBool("siteDnsFallback", false);
         set => Set("siteDnsFallback", value);
-    }
-
-    public string Proxy
-    {
-        get => GetString("proxy", string.Empty);
-        set => Set("proxy", value.Trim());
     }
 
     public bool DataSavingMode
@@ -590,6 +598,11 @@ public sealed class AppSettings
         }
     }
 
+    public JsonObject BlockPresets
+    {
+        get { lock (_lock) return _values["blockPresets"]?.DeepClone() as JsonObject ?? new(); }
+        set => SetNode("blockPresets", value.DeepClone());
+    }
     public JsonObject BlockedIdentities(bool authors)
     {
         lock (_lock)
@@ -714,6 +727,7 @@ public sealed class AppSettings
                 await restore().ConfigureAwait(false);
                 var contents=await File.ReadAllTextAsync(AppPaths.SettingsFile,CancellationToken.None).ConfigureAwait(false);
                 var loaded=JsonNode.Parse(contents) as JsonObject ?? throw new JsonException();
+                var removedProxy = loaded.Remove("proxy");
                 bool coversChanged,privacyChanged;
                 lock (_lock)
                 {
@@ -726,6 +740,7 @@ public sealed class AppSettings
                     privacyChanged=oldPrivate!=Incognito;
                     FreshInstall=false;
                 }
+                if (removedProxy) await WriteCurrentAsync(CancellationToken.None).ConfigureAwait(false);
                 if(coversChanged)CoverPrivacyChanged?.Invoke();
                 if(privacyChanged)HistoryPrivacyChanged?.Invoke();
             });
