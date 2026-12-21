@@ -175,6 +175,9 @@ impl SourceService {
         {
             return Err(SourceFailure::Unsupported);
         }
+        if let Some(curated) = park_domain::curated_search_translation(&text, &target) {
+            return Ok(curated.to_owned());
+        }
         if request.cancelled.is_cancelled() {
             return Err(SourceFailure::Cancelled);
         }
@@ -316,6 +319,7 @@ impl SourceService {
             let (raw, _detected) = translation_text(&response.body)?;
             finalize_translation(target, raw)
         };
+        let translated = park_domain::normalize_search_translation(text, target, &translated);
         if translated.len() <= 16_384 {
             let mut cache = state()?;
             cache.ready.push_back((key, translated.clone()));
@@ -325,6 +329,19 @@ impl SourceService {
         }
         Ok(translated)
     }
+}
+
+#[uniffi::export]
+pub fn search_keyword_script(keyword: String) -> Option<String> {
+    park_domain::search_keyword_script(&keyword).map(str::to_owned)
+}
+
+#[uniffi::export]
+pub fn site_search_targets(language: String, query_script: String) -> Vec<String> {
+    park_domain::site_search_targets(&language, &query_script)
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
 }
 
 #[cfg(test)]
