@@ -114,7 +114,7 @@ internal suspend fun aggregateSiteTerms(
         val loaded = needNetwork.map { target ->
             async {
                 target to try {
-                    val res = translate(context, prefs.proxy, trimmed, target).trim()
+                    val res = translate(context, trimmed, target).trim()
                     if (target == "en" && res.equals("tik tok", ignoreCase = true)) "tiktok" else res
                 } catch (cancel: CancellationException) { throw cancel }
                 catch (_: Exception) { null }
