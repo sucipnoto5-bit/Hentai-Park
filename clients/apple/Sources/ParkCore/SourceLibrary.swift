@@ -86,6 +86,8 @@ public struct InstalledSite: Identifiable, Sendable {
   public let reverseCategory: String?
   /// Content language declared by the plugin manifest, e.g. 'zh' | 'en' | 'multi'.
   public let language: String?
+  public let serviceDescription: String?
+  public let vpnHint: Bool
   public let entryFeed: Feed?
   public let search: Bool?
   public let searchSuggestions: Bool
@@ -135,6 +137,8 @@ public struct InstalledSite: Identifiable, Sendable {
     brandColor = site["color"] as? String
     reverseCategory = site["reverseCategory"] as? String
     language = site["language"] as? String
+    serviceDescription = site["description"] as? String
+    vpnHint = site["vpnHint"] as? Bool == true
     search = site["search"] as? Bool
     searchEnabled = site["enabled"] as? Bool != false
     workIDPattern = site["idPattern"] as? String
@@ -180,7 +184,10 @@ public struct DetailSearchTag: Hashable, Sendable, Decodable {
   public var namespace = ""
   public let keyword: String
   public let filters: [String: PluginOptionValue]
-  private enum Keys: String, CodingKey { case name, keyword, filters }
+  public var groupLabel: String?
+  public var count: Int?
+  public var searchTerm: String?
+  private enum Keys: String, CodingKey { case name, keyword, filters, count, searchTerm }
 
   public init(name: String, keyword: String? = nil, filters: [String: PluginOptionValue] = [:]) {
     self.name = name
@@ -196,6 +203,9 @@ public struct DetailSearchTag: Hashable, Sendable, Decodable {
       self.init(name: try values.decode(String.self, forKey: .name),
         keyword: try values.decodeIfPresent(String.self, forKey: .keyword),
         filters: try values.decodeIfPresent([String: PluginOptionValue].self, forKey: .filters) ?? [:])
+      count = try? values.decode(Int.self, forKey: .count)
+      searchTerm = try? values.decode(String.self, forKey: .searchTerm)
+      if searchTerm?.isEmpty == true { searchTerm = nil }
     }
   }
 }
@@ -256,7 +266,8 @@ extension ProgressSession {
 private struct SiteWorkTag: Decodable, Sendable {
   let namespace: String
   let entries: [DetailSearchTag]
-  private enum Keys: String, CodingKey { case namespace, tags }
+  var label: String?
+  private enum Keys: String, CodingKey { case namespace, tags, label }
   init(from decoder: Decoder) throws {
     if let flat = try? decoder.singleValueContainer().decode(String.self) {
       namespace = ""
@@ -264,7 +275,12 @@ private struct SiteWorkTag: Decodable, Sendable {
     } else {
       let group = try decoder.container(keyedBy: Keys.self)
       namespace = try group.decodeIfPresent(String.self, forKey: .namespace) ?? ""
-      entries = try group.decode([DetailSearchTag].self, forKey: .tags)
+      if group.contains(.tags) {
+        label = try? group.decode(String.self, forKey: .label)
+        entries = try group.decode([DetailSearchTag].self, forKey: .tags)
+      } else {
+        entries = [try DetailSearchTag(from: decoder)]
+      }
     }
   }
 }
@@ -401,6 +417,8 @@ public struct SiteWork: Decodable, Identifiable, Sendable {
   public fileprivate(set) var commentURL: String?
   public let cover: String?
   private let tagGroups: [SiteWorkTag]?
+  public let tagSearchMaxTerms: Int?
+  public let tagSearchMaxLength: Int?
   public var tags: [String]? {
     tagGroups?.flatMap { group in group.entries.map { group.namespace.isEmpty ? $0.name : group.namespace + ":" + $0.name } }
   }
@@ -408,6 +426,7 @@ public struct SiteWork: Decodable, Identifiable, Sendable {
     tagGroups?.flatMap { group in group.entries.map { entry in
       var tag = entry
       tag.namespace = group.namespace
+      tag.groupLabel = group.label
       return tag
     } } ?? []
   }
@@ -458,7 +477,7 @@ public struct SiteWork: Decodable, Identifiable, Sendable {
     case rawRating = "rating"
     case rawViews = "views"
     case badge, badgeColor, language, mediaKind, coverBlurred
-    case tagGroups = "tags"
+    case tagGroups = "tags", tagSearchMaxTerms, tagSearchMaxLength
     case workCode, editions, authors, authorSearch
     case thumbnails, thumbnailsTotal
     case voiceRoot, voiceMediaForm, voiceTrackKinds, voiceSubtitles, voiceLanguageStatus
