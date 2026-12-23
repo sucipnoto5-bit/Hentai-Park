@@ -1,11 +1,11 @@
 using System.Collections.Concurrent;
 using System.Reflection;
 using System.Text;
-using System.Text.Json;
-using System.Text.Json.Nodes;
 using Park.Core;
+using Park.Core.Configuration;
 using Park.Core.Localization;
 using Park.Engine.Sources;
+using Park.Native.Bindings;
 
 namespace Park.App.Services;
 
@@ -85,26 +85,40 @@ internal static class ContentTranslation
     internal static Task<string> TranslateAsync(string text, CancellationToken ct) =>
         TranslateToAsync(text, PublicContract.Languages.First(language => language.Id == L.CurrentLocale).TranslationId, ct);
 
-    internal static async Task<string> TranslateToAsync(string text, string targetLanguage, CancellationToken ct)
+    private static Task<string> TranslateToAsync(string text, string targetLanguage, CancellationToken ct)
     {
-        if (SearchCache.TryGetValue((targetLanguage, text), out var cached)) return cached;
-        var url = "https://translate.googleapis.com/translate_a/t?client=gtx&sl=auto&dt=t&tl=" +
-            Uri.EscapeDataString(targetLanguage) + "&q=" + Uri.EscapeDataString(text);
-        var options = JsonSerializer.SerializeToElement(new { url, followRedirects = false, timeout = 12000 });
-        var response = await AppHost.Instance.Http.SendSourceRequestAsync("_translation", ["translate.googleapis.com"], "native", options, ct);
-        if (response.Status is < 200 or >= 300 || response.Body.Length > 512000 ||
-            JsonNode.Parse(response.Body) is not JsonArray rows)
-            throw new InvalidDataException();
-        if (rows.FirstOrDefault() is not JsonArray sentences) throw new InvalidDataException();
-        var translated = sentences.FirstOrDefault() is JsonValue textValue
-            ? textValue.GetValue<string>()
-            : string.Concat(sentences.OfType<JsonArray>().Select(row => row.FirstOrDefault()?.GetValue<string>()));
-        translated = translated.Trim();
-        if (translated.Length == 0) throw new InvalidDataException();
-        if (targetLanguage.Equals("zh-CN", StringComparison.OrdinalIgnoreCase) || targetLanguage.Equals("zh-Hans", StringComparison.OrdinalIgnoreCase))
-            translated = TraditionalToSimplified(translated);
-        if (SearchCache.Count < 256) SearchCache[(targetLanguage, text)] = translated;
-        return translated;
+        return Task.Run(() =>
+        {
+            if (SearchCache.TryGetValue((targetLanguage, text), out var cached)) return cached;
+            var service = AppHost.Instance.TextService ?? throw new InvalidOperationException();
+            service.SetSiteDnsFallback(AppSettings.Instance.SiteDnsFallback);
+            using var request = new Request();
+            using var registration = ct.Register(request.Cancel);
+            var output = new StringBuilder();
+            // The shared translator accepts up to 1,000 UTF-16 units per request.
+            for (var start = 0; start < text.Length;)
+            {
+                ct.ThrowIfCancellationRequested();
+                var end = Math.Min(start + 1000, text.Length);
+                if (end < text.Length && char.IsLowSurrogate(text[end])) end--;
+                var chunk = text.AsSpan(start, end - start);
+                var content = chunk.Trim();
+                if (content.IsEmpty) output.Append(chunk);
+                else
+                {
+                    output.Append(chunk[..(chunk.Length - chunk.TrimStart().Length)]);
+                    output.Append(service.TranslateText(content.ToString(), targetLanguage, request));
+                    output.Append(chunk[chunk.TrimEnd().Length..]);
+                }
+                start = end;
+            }
+            ct.ThrowIfCancellationRequested();
+            var translated = output.ToString();
+            if (targetLanguage.Equals("zh-CN", StringComparison.OrdinalIgnoreCase) || targetLanguage.Equals("zh-Hans", StringComparison.OrdinalIgnoreCase))
+                translated = TraditionalToSimplified(translated);
+            if (SearchCache.Count < 256) SearchCache[(targetLanguage, text)] = translated;
+            return translated;
+        }, ct);
     }
 
     internal static string? SearchKeywordScript(string keyword)
