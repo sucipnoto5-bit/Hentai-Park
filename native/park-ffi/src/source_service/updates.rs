@@ -2,16 +2,38 @@ use super::*;
 use park_domain::updates::Release;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{fs, io::Write};
+use std::{fs, io::Write, sync::Mutex, time::Instant};
 
 const LATEST: &str = "https://api.github.com/repos/twobirdsfly/Hentai-Park/releases/latest";
 const RELEASES: &str = "https://api.github.com/repos/twobirdsfly/Hentai-Park/releases?per_page=100";
+// 自动检查节流：成功结果 6 小时内不重复请求 GitHub；失败后 30 分钟内不再尝试。
+// 手动检查不受限制，用户显式点击时总是真实联网。
+const AUTO_THROTTLE: Duration = Duration::from_secs(6 * 3600);
+const FAILURE_BACKOFF: Duration = Duration::from_secs(30 * 60);
+#[derive(Default)]
+struct CheckThrottle {
+    success: Option<Instant>,
+    failure: Option<Instant>,
+}
+impl CheckThrottle {
+    fn allow(&self, now: Instant) -> bool {
+        self.failure.is_none_or(|at| now.duration_since(at) >= FAILURE_BACKOFF)
+    }
+    fn fresh(&self, now: Instant) -> bool {
+        self.success.is_some_and(|at| now.duration_since(at) < AUTO_THROTTLE)
+    }
+}
 #[derive(Object)]
 pub struct AppRelease {
     release: Release,
     latest: Option<Release>,
     host: Arc<RouteHost>,
 }
+// 检查节流状态挂在 SourceService 上；仅约束自动检查，手动检查总是放行。
+static AUTO_CHECK: Mutex<CheckThrottle> = Mutex::new(CheckThrottle {
+    success: None,
+    failure: None,
+});
 #[uniffi::export(callback_interface)]
 pub trait UpdateProgress: Send + Sync {
     fn received(&self, bytes: u64, total: u64);
@@ -71,11 +93,48 @@ impl SourceService {
         manual: bool,
         call: Arc<Request>,
     ) -> Result<Option<Arc<AppRelease>>> {
-        let session = self
-            .routes
-            .sessions
-            .partition("_updates", Purpose::Repository)
-            .map_err(net)?;
+        let now = Instant::now();
+        if !manual {
+            let throttle = AUTO_CHECK.lock().ok();
+            if throttle.as_ref().is_some_and(|state| !state.allow(now)) {
+                return Ok(None);
+            }
+            if throttle.as_ref().is_some_and(|state| state.fresh(now)) {
+                // 6 小时内已确认过最新：直接返回空结果，客户端按「已是最新」处理。
+                return Ok(None);
+            }
+        }
+        let checked = check_app_release_uncached(self, &current, manual, call);
+        if let Ok(mut state) = AUTO_CHECK.lock() {
+            match &checked {
+                Ok(None) => {
+                    state.success = Some(now);
+                    state.failure = None;
+                }
+                Ok(Some(_)) => {
+                    state.success = None;
+                    state.failure = None;
+                }
+                Err(_) => state.failure = Some(now),
+            }
+        }
+        checked
+    }
+}
+
+// uniffi::export 会导出 impl 块里的全部方法（含私有），真实网络检查放在
+// 自由函数中避免进入 FFI 表面；两个实现共用同一逻辑。
+fn check_app_release_uncached(
+    service: &SourceService,
+    current: &str,
+    manual: bool,
+    call: Arc<Request>,
+) -> Result<Option<Arc<AppRelease>>> {
+    let session = service
+        .routes
+        .sessions
+        .partition("_updates", Purpose::Repository)
+        .map_err(net)?;
         let fetch = |url: &str| -> Result<Value> {
             let mut req = request(
                 Url::parse(url).map_err(|_| SourceFailure::Unsupported)?,
@@ -83,10 +142,10 @@ impl SourceService {
             );
             req.headers
                 .insert("accept", "application/vnd.github+json".parse().unwrap());
-            let response = self
+            let response = service
                 .routes
                 .runtime
-                .block_on(self.routes.transport.execute(
+                .block_on(service.routes.transport.execute(
                     &session,
                     &["api.github.com".into()],
                     req,
@@ -113,7 +172,7 @@ impl SourceService {
             return Ok(Some(Arc::new(AppRelease {
                 release,
                 latest: None,
-                host: self.routes.clone(),
+                host: service.routes.clone(),
             })));
         }
         let releases_doc = fetch(RELEASES)?;
@@ -153,10 +212,9 @@ impl SourceService {
         Ok(Some(Arc::new(AppRelease {
             release: primary,
             latest: alternate,
-            host: self.routes.clone(),
+            host: service.routes.clone(),
         })))
     }
-}
 #[uniffi::export]
 impl AppRelease {
     pub fn description(&self, chinese: bool, abis: Vec<String>) -> String {
