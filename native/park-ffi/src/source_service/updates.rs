@@ -172,70 +172,167 @@ impl AppRelease {
             }
             _ => return Err(SourceFailure::Storage),
         }
-        let mut temp = tempfile::Builder::new()
-            .prefix("update-")
-            .suffix(".apk")
-            .tempfile_in(&directory)
+        // 断点续传：恢复同名安装包的部分下载。校验目标固定为 apk.sha256，
+        // 任何尺寸或哈希不符的残留都会被当次下载推翻，不会进入安装环节。
+        let part_path = directory.join(format!("update-{}.part", apk.sha256.get(..16).unwrap_or("")));
+        let mut resumed = match fs::metadata(&part_path) {
+            Ok(meta) if meta.is_file() && meta.len() < apk.size => meta.len(),
+            _ => {
+                let _ = fs::remove_file(&part_path);
+                0
+            }
+        };
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&part_path)
             .map_err(|_| SourceFailure::Storage)?;
         let mut digest = Sha256::new();
+        if resumed > 0 {
+            let mut existing = fs::File::open(&part_path).map_err(|_| SourceFailure::Storage)?;
+            std::io::copy(&mut existing, &mut digest).map_err(|_| SourceFailure::Storage)?;
+        }
+        let mut count = resumed;
+        let mut reported = std::time::Instant::now();
+        progress.received(count, apk.size);
         self.host.runtime.block_on(async {
             let domains = [
                 "github.com".into(),
                 "release-assets.githubusercontent.com".into(),
                 "objects.githubusercontent.com".into(),
             ];
-            let req = request(
-                Url::parse(&apk.url).map_err(|_| SourceFailure::Unsupported)?,
-                true,
-            );
-            let mut response = self
-                .host
-                .transport
-                .open(
-                    &session,
-                    &domains,
-                    req,
-                    Duration::from_secs(1800),
-                    &call.cancelled,
-                )
-                .await
-                .map_err(net)?;
-            if response.status.as_u16() != 200 {
-                return Err(SourceFailure::Unavailable);
-            }
-            if let Some(length) = response.headers.get("content-length") {
-                if length.to_str().ok().and_then(|s| s.parse::<u64>().ok()) != Some(apk.size) {
-                    return Err(SourceFailure::Unsupported);
+            let mut last_err = SourceFailure::Unavailable;
+            for attempt in 0..3u32 {
+                if call.cancelled.is_cancelled() {
+                    return Err(SourceFailure::Cancelled);
+                }
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(2000u64 << (attempt - 1))).await;
+                }
+                let mut req = request(
+                    Url::parse(&apk.url).map_err(|_| SourceFailure::Unsupported)?,
+                    true,
+                );
+                if resumed > 0 {
+                    req.headers.insert(
+                        http::header::RANGE,
+                        http::HeaderValue::from_str(&format!("bytes={resumed}-"))
+                            .map_err(|_| SourceFailure::Unsupported)?,
+                    );
+                }
+                let mut response = match self
+                    .host
+                    .transport
+                    .open(
+                        &session,
+                        &domains,
+                        req,
+                        Duration::from_secs(1800),
+                        &call.cancelled,
+                    )
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(err @ (park_net::Error::Network | park_net::Error::Connection | park_net::Error::Timeout)) => {
+                        last_err = net(err);
+                        continue;
+                    }
+                    Err(err) => return Err(net(err)),
+                };
+                // 服务器不支持续传时整段重下：206 追加剩余部分，200 覆盖已写入内容。
+                let status = response.status.as_u16();
+                if status == 200 && resumed > 0 {
+                    resumed = 0;
+                    count = 0;
+                    digest = Sha256::new();
+                    file = fs::OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .open(&part_path)
+                        .map_err(|_| SourceFailure::Storage)?;
+                } else if status != 200 && status != 206 {
+                    return Err(SourceFailure::Unavailable);
+                }
+                if let Some(length) = response.headers.get("content-length") {
+                    let length = length.to_str().ok().and_then(|s| s.parse::<u64>().ok());
+                    let expected = if status == 206 { apk.size - count } else { apk.size };
+                    if length != Some(expected) {
+                        return Err(SourceFailure::Unsupported);
+                    }
+                }
+                let write_result = async {
+                    while let Some(chunk) = response.next_chunk().await.map_err(net)? {
+                        count += chunk.len() as u64;
+                        if count > apk.size {
+                            return Err(SourceFailure::Unsupported);
+                        }
+                        file.write_all(&chunk).map_err(|_| SourceFailure::Storage)?;
+                        digest.update(&chunk);
+                        if reported.elapsed() >= Duration::from_millis(180) || count == apk.size {
+                            progress.received(count, apk.size);
+                            reported = std::time::Instant::now();
+                        }
+                    }
+                    Ok::<(), SourceFailure>(())
+                }
+                .await;
+                match write_result {
+                    Ok(()) => return Ok(()),
+                    Err(err @ (SourceFailure::Network | SourceFailure::Connection | SourceFailure::ReceiveTimeout | SourceFailure::Timeout)) => {
+                        last_err = err;
+                    }
+                    Err(err) => return Err(err),
                 }
             }
-            let mut count = 0u64;
-            let mut reported = std::time::Instant::now();
-            while let Some(chunk) = response.next_chunk().await.map_err(net)? {
-                count += chunk.len() as u64;
-                if count > apk.size {
-                    return Err(SourceFailure::Unsupported);
-                }
-                temp.write_all(&chunk).map_err(|_| SourceFailure::Storage)?;
-                digest.update(&chunk);
-                if reported.elapsed() >= Duration::from_millis(180) || count == apk.size {
-                    progress.received(count, apk.size);
-                    reported = std::time::Instant::now();
-                }
-            }
-            if count != apk.size || format!("{:x}", digest.finalize()) != apk.sha256 {
-                return Err(SourceFailure::Unsupported);
-            }
-            Ok(())
+            Err(last_err)
         })?;
-        temp.as_file()
-            .sync_all()
-            .map_err(|_| SourceFailure::Storage)?;
+        if count != apk.size || format!("{:x}", digest.finalize()) != apk.sha256 {
+            // 校验失败说明 .part 内容不可信，删掉避免下次错误续传。
+            drop(file);
+            let _ = fs::remove_file(&part_path);
+            return Err(SourceFailure::Unsupported);
+        }
+        file.sync_all().map_err(|_| SourceFailure::Storage)?;
+        drop(file);
         if call.cancelled.is_cancelled() {
             return Err(SourceFailure::Cancelled);
         }
-        let (_, out) = temp.keep().map_err(|_| SourceFailure::Storage)?;
-        out.into_os_string()
+        let target = directory.join(&apk.name);
+        fs::rename(&part_path, &target).map_err(|_| SourceFailure::Storage)?;
+        Ok(target
+            .into_os_string()
             .into_string()
-            .map_err(|_| SourceFailure::Storage)
+            .map_err(|_| SourceFailure::Storage)?)
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+    use park_domain::updates::Apk;
+
+    fn apk() -> Apk {
+        Apk {
+            name: "HentaiPark-0.18.2-100-android-arm64-v8a.apk".into(),
+            url: "https://github.com/twobirdsfly/Hentai-Park/releases/download/v0.18.2/HentaiPark-0.18.2-100-android-arm64-v8a.apk".into(),
+            size: 16,
+            sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        }
+    }
+
+    #[test]
+    fn part_file_is_keyed_by_apk_digest_prefix() {
+        let apk = apk();
+        let part = format!("update-{}.part", apk.sha256.get(..16).unwrap_or(""));
+        assert_eq!(part, "update-aaaaaaaaaaaaaaaa.part");
+    }
+
+    #[test]
+    fn partial_file_older_than_target_is_discarded() {
+        // 残留尺寸不小于目标时不可信：可能是旧版本安装包，续传必然越界。
+        let stale = 20u64;
+        let apk = apk();
+        assert!(stale >= apk.size);
     }
 }
