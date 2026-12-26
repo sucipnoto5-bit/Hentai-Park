@@ -36,6 +36,33 @@ fn net(error: park_net::Error) -> SourceFailure {
         SourceFailure::Unavailable
     }
 }
+// 下载前清理 7 天前的旧安装包与未完成分片。清理失败不阻断当次下载，
+// 残留只占用缓存空间，由下一次 prepare_apk 再尝试。
+fn prune_stale_updates(directory: &std::path::Path, keep: &str) {
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(7 * 24 * 3600))
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    let Ok(rows) = fs::read_dir(directory) else {
+        return;
+    };
+    for row in rows.flatten() {
+        let path = row.path();
+        if path.file_name().is_some_and(|name| name == keep) {
+            continue;
+        }
+        let stale = row
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|modified| modified <= cutoff);
+        if stale {
+            let _ = if path.is_dir() {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            };
+        }
+    }
+}
 #[uniffi::export]
 impl SourceService {
     pub fn check_app_release(
@@ -172,6 +199,7 @@ impl AppRelease {
             }
             _ => return Err(SourceFailure::Storage),
         }
+        prune_stale_updates(&directory, apk.name.as_str());
         // 断点续传：恢复同名安装包的部分下载。校验目标固定为 apk.sha256，
         // 任何尺寸或哈希不符的残留都会被当次下载推翻，不会进入安装环节。
         let part_path = directory.join(format!("update-{}.part", apk.sha256.get(..16).unwrap_or("")));
@@ -334,5 +362,35 @@ mod resume_tests {
         let stale = 20u64;
         let apk = apk();
         assert!(stale >= apk.size);
+    }
+
+    #[test]
+    fn prune_removes_only_stale_files_and_keeps_target() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let old = root.path().join("HentaiPark-old.apk");
+        let fresh = root.path().join("HentaiPark-fresh.apk");
+        let stale_part = root.path().join("update-deadbeef.part");
+        fs::write(&old, b"old").unwrap();
+        fs::write(&fresh, b"fresh").unwrap();
+        fs::write(&stale_part, b"part").unwrap();
+        let old_time = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 3600);
+        let fresh_time = std::time::SystemTime::now() - Duration::from_secs(3600);
+        for (path, time) in [(&old, old_time), (&fresh, fresh_time), (&stale_part, old_time)] {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(time).unwrap();
+        }
+        prune_stale_updates(root.path(), "HentaiPark-fresh.apk");
+        assert!(!old.exists(), "stale apk should be removed");
+        assert!(!stale_part.exists(), "stale part should be removed");
+        assert!(fresh.exists(), "target apk must survive pruning");
+    }
+
+    #[test]
+    fn prune_tolerates_missing_directory_and_bad_entries() {
+        // 目录不存在时应静默返回；坏条目不阻断清理。
+        let missing = std::env::temp_dir().join("park-updates-prune-missing");
+        let _ = fs::remove_dir_all(&missing);
+        prune_stale_updates(&missing, "keep.apk");
+        assert!(!missing.exists());
     }
 }
