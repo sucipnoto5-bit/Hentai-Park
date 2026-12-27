@@ -516,6 +516,38 @@ impl Session {
         Ok(())
     }
 
+    /// Media routes may reuse only cookies for the source's declared site hosts.
+    pub fn copy_site_cookies_from(
+        &self,
+        source: &Session,
+        domains: &[String],
+    ) -> Result<(), Error> {
+        if self.purpose != Purpose::Media || source.purpose != Purpose::Source {
+            return Err(Error::Blocked);
+        }
+        let source_state = source.lock()?;
+        let mut next = CookieStore::default();
+        for cookie in source_state.jar.iter_unexpired() {
+            let host = match &cookie.domain {
+                cookie_store::CookieDomain::HostOnly(host)
+                | cookie_store::CookieDomain::Suffix(host) => host,
+                _ => continue,
+            };
+            let Ok(url) = Url::parse(&format!("https://{host}/")) else {
+                continue;
+            };
+            if !crate::public_https(&url) || crate::authorize(&url, domains).is_err() {
+                continue;
+            }
+            let raw = cookie::Cookie::from(cookie.clone());
+            let _ = next.insert_raw(&raw, &url);
+        }
+        let mut state = self.lock()?;
+        state.jar = next;
+        state.reload = false;
+        Ok(())
+    }
+
     pub fn cookies(
         &self,
         url: &Url,
@@ -605,7 +637,7 @@ impl Session {
         if epoch.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        if !self.purpose.credentials() {
+        if !self.purpose.credentials() && self.purpose != Purpose::Media {
             return Ok(String::new());
         }
         let mut values = state.jar.matches(url);
@@ -713,5 +745,47 @@ impl Sessions {
         };
         entries.insert(key, session.clone());
         Ok(session)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn media_session_reuses_only_declared_site_cookies() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = Sessions::new(dir.path());
+        let source = sessions.partition("demo", Purpose::Source).unwrap();
+        let media = sessions.partition("demo", Purpose::Media).unwrap();
+
+        let site = Url::parse("https://www.example.com/").unwrap();
+        let other = Url::parse("https://other.example.net/").unwrap();
+        let mut values = BTreeMap::new();
+        values.insert("session".to_owned(), "site".to_owned());
+        source
+            .set_cookies(&site, &["example.com".to_owned()], &values)
+            .unwrap();
+        source
+            .set_cookies(&other, &["example.net".to_owned()], &values)
+            .unwrap();
+
+        media
+            .copy_site_cookies_from(&source, &["example.com".to_owned()])
+            .unwrap();
+        let token = CancellationToken::new();
+        assert_eq!(media.header(&site, &token).unwrap(), "session=site");
+        assert_eq!(media.header(&other, &token).unwrap(), "");
+    }
+
+    #[test]
+    fn media_session_refuses_non_source_cookies() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = Sessions::new(dir.path());
+        let media = sessions.partition("demo", Purpose::Media).unwrap();
+        assert!(media
+            .copy_site_cookies_from(&media, &["example.com".to_owned()])
+            .is_err());
     }
 }

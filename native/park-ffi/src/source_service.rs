@@ -539,6 +539,7 @@ pub struct VideoLines {
     episode: Option<(String, String)>,
     web: Option<Arc<WebPlayback>>,
     owner: String,
+    domains: Vec<String>,
     grant: Vec<VideoSource>,
     host: Arc<RouteHost>,
 }
@@ -696,6 +697,7 @@ impl SourceService {
                 live,
                 episode: None,
                 owner: source,
+                domains: Vec::new(),
                 grant: Vec::new(),
                 web: Some(Arc::new(WebPlayback(navigation))),
                 host: self.routes.clone(),
@@ -866,10 +868,18 @@ impl RouteHost {
             let line = VideoSource::from_plugin(manifest, entry)
                 .map_err(|_| SourceFailure::Unsupported)?;
             if line.hls {
+                let media_domains = SourceService::declared_domains(manifest);
                 let client = |line| -> Result<_> {
                     let session = self
                         .sessions
                         .partition(&source, Purpose::Media)
+                        .map_err(|_| SourceFailure::Storage)?;
+                    let source_session = self
+                        .sessions
+                        .partition(&source, Purpose::Source)
+                        .map_err(|_| SourceFailure::Storage)?;
+                    session
+                        .copy_site_cookies_from(&source_session, &media_domains)
                         .map_err(|_| SourceFailure::Storage)?;
                     Ok(park_media::hls::HlsClient::new_with_browser(
                         self.transport.clone(),
@@ -927,6 +937,7 @@ impl RouteHost {
             live,
             episode,
             web: None,
+            domains: SourceService::declared_domains(manifest),
             owner: source,
             grant,
             host: self.clone(),
@@ -957,6 +968,14 @@ impl VideoLines {
             .host
             .sessions
             .partition(&self.owner, Purpose::Media)
+            .map_err(|_| SourceFailure::Storage)?;
+        let source_session = self
+            .host
+            .sessions
+            .partition(&self.owner, Purpose::Source)
+            .map_err(|_| SourceFailure::Storage)?;
+        session
+            .copy_site_cookies_from(&source_session, &self.domains)
             .map_err(|_| SourceFailure::Storage)?;
         let token = request.cancelled.child_token();
         let mut hls = None;
