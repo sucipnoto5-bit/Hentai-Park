@@ -2,7 +2,6 @@ package com.hentaipark.hentai_park
 
 import android.content.Context
 import android.content.pm.ActivityInfo
-import android.os.Build
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -633,18 +632,10 @@ internal fun VoicePlayer(
                     ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                 }
                 controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                if (displayMode == VideoDisplay.Landscape) {
-                    controller.hide(WindowInsetsCompat.Type.systemBars())
-                } else {
-                    controller.hide(WindowInsetsCompat.Type.statusBars())
-                    controller.show(WindowInsetsCompat.Type.navigationBars())
-                    controller.isAppearanceLightNavigationBars = false
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) window.isNavigationBarContrastEnforced = false
-                    if (Build.VERSION.SDK_INT < 35) {
-                        @Suppress("DEPRECATION")
-                        window.navigationBarColor = Color.Black.toArgb()
-                    }
-                }
+                // 竖屏与横屏全屏行为一致：隐藏全部系统栏，下滑可临时唤出。
+                // 竖屏保留导航栏时手势条会盖在视频画面与底部控件上，无法真正全屏；
+                // 全屏舞台是 fillMaxSize()，没有导航栏避让，必须隐藏而不是保留。
+                controller.hide(WindowInsetsCompat.Type.systemBars())
             } else if (barMemory.recorded) {
                 activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 if (barMemory.status) controller.show(WindowInsetsCompat.Type.statusBars())
